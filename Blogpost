@@ -1,0 +1,222 @@
+i# Running AI Workloads in WASM-Powered Containers — A Practical Guide
+
+> *Presented at KubeCon + CloudNativeCon India 2026*
+> *By Abhineet Saxena, Systems Reliability Engineering II, Nutanix*
+
+---
+
+## The Problem with AI Containers Today
+
+When you containerize an AI workload today, you carry a lot of weight you didn't ask for.
+
+A typical AI inference container bundles:
+- A full Linux userland
+- Python runtime
+- CUDA libraries
+- PyTorch or TensorFlow
+- Your model serving framework
+
+Before your model even loads, you're already looking at 2–10 GB of image size. Every new node in your cluster needs to pull that. Cold starts involve downloading gigabytes before the first inference token is generated. Switch from an NVIDIA GPU to AMD? Rebuild everything. Deploy to ARM edge devices? Build again.
+
+The container model was designed for running services, not for deploying AI at scale across heterogeneous hardware.
+
+---
+
+## What WebAssembly Changes
+
+WebAssembly (WASM) is a binary instruction format originally built for browsers. Since 2019, when the WebAssembly System Interface (WASI) was introduced, it has been running outside the browser — on servers, edge devices, and now inside container orchestration systems like Kubernetes.
+
+Four properties make it interesting for AI:
+
+**Small** — A WASM binary is just the application logic. No OS, no runtime, no bundled dependencies. Our demo AI app is 158 KB.
+
+**Portable** — The same `.wasm` binary runs on x86, ARM, and RISC-V without rebuilding. Compile once, run everywhere — for real.
+
+**Secure** — WASM runs in a capability-based sandbox. The module starts with zero access to filesystem, network, or hardware. Every capability must be explicitly granted.
+
+**Fast to start** — The runtime cold start for WasmEdge is measured in milliseconds, not seconds.
+
+---
+
+## The Architecture: How a WASM-Powered Container Actually Works
+
+The key piece is a container runtime called **crun**, compiled with WasmEdge support. When Docker receives a container marked with `--platform=wasi/wasm` and the annotation `run.oci.handler=wasm`, instead of using the default runc runtime, it hands the container to crun, which then hands the `.wasm` binary to WasmEdge for execution.
+
+```
+docker run --runtime=crun --platform=wasi/wasm
+        ↓
+crun (OCI runtime, compiled with --with-wasmedge)
+        ↓
+WasmEdge Runtime + wasi-nn GGML Plugin
+        ↓
+llama-simple.wasm (158 KB — no OS, no Linux userland)
+        ↓ calls wasi-nn API
+GGML/llama.cpp backend on host CPU
+        ↓
+Llama-3.2-1B-Instruct-Q5_K_M.gguf (870 MB, on host filesystem)
+```
+
+The container image is built `FROM scratch` — literally nothing inside except the wasm binary. The model file lives on the host and gets mounted in at runtime through a volume. The WASM sandbox wraps only the code, not the data.
+
+### What is wasi-nn?
+
+WASM's sandbox is deliberately isolated — it cannot access GPU, TPU, FPGA, or CPU SIMD instructions by default. Without hardware acceleration, AI inference would be unusably slow.
+
+wasi-nn (WebAssembly Neural Network Interface) is the controlled door that solves this. Your wasm app makes four standard API calls:
+
+```
+load_model()   → load the AI model
+set_input()    → pass in the prompt
+compute()      → run inference
+get_output()   → get the result
+```
+
+WasmEdge receives these calls, routes them to the appropriate backend — GGML for CPU, CUDA for NVIDIA GPU, OpenVINO for Intel hardware — and returns the result. The wasm binary never changes. Hardware becomes a deployment decision, not a development one.
+
+---
+
+## The Demo: Same Model, Same Machine, Two Runtimes
+
+I ran both demos on an AWS c6i.2xlarge instance (8 vCPU, 16 GB RAM, Intel Xeon 8375C) with the same model: `Llama-3.2-1B-Instruct-Q5_K_M.gguf`.
+
+### Demo 1 — Standard Docker container (runc + native llama.cpp)
+
+```bash
+docker run -d --name d1 \
+  -v ~/models:/models \
+  --entrypoint /app/llama-completion \
+  ghcr.io/ggml-org/llama.cpp:light \
+  -m /models/Llama-3.2-1B-Instruct-Q5_K_M.gguf \
+  -p "Explain WebAssembly in 3 sentences." \
+  -n 128 -no-cnv --perf -t 8
+
+sleep 2 && docker stats d1 --no-stream \
+  --format "{{.MemUsage}}\t{{.CPUPerc}}" > ~/demo1_resources.log
+
+docker wait d1 >/dev/null
+docker logs d1 2>&1 | tee ~/demo1.log
+docker rm -f d1 >/dev/null
+```
+
+### Demo 2 — WasmEdge-powered container (crun + wasm)
+
+```bash
+docker run -d --name d2 \
+  --runtime=crun \
+  --platform=wasi/wasm \
+  --annotation run.oci.handler=wasm \
+  --env WASMEDGE_PLUGIN_PATH=/home/ubuntu/.wasmedge/plugin \
+  --env WASMEDGE_WASINN_PRELOAD=default:GGML:AUTO:/models/Llama-3.2-1B-Instruct-Q5_K_M.gguf \
+  -v ~/models:/models \
+  -v /home/ubuntu/.wasmedge/plugin:/home/ubuntu/.wasmedge/plugin \
+  wasm-llama-demo:latest \
+  --prompt "Explain WebAssembly in 3 sentences." \
+  --ctx-size 4096 --n-predict 128 --log-enable
+
+sleep 3 && docker stats d2 --no-stream \
+  --format "{{.MemUsage}}\t{{.CPUPerc}}" > ~/demo2_resources.log
+
+docker wait d2 >/dev/null
+docker logs d2 2>&1 | tee ~/demo2.log
+docker rm -f d2 >/dev/null
+```
+
+---
+
+## Results
+
+```
+METRIC                 DOCKER (runc)        WASMEDGE (crun)
+---------------------- -------------------- --------------------
+Image size             1.21GB               633kB
+Load time (ms)         2142.28              1953.80
+Eval speed (t/s)       42.55                4.65
+Total time (ms)        2334.05              23500.14
+Memory usage           4.078GiB             211.6MiB
+CPU usage              458.54%              399.85%
+```
+
+---
+
+## Reading the Results Honestly
+
+**Image size: 1.21 GB vs 633 KB — ~1,900x smaller**
+
+This is the most striking number. The Docker image carries a full Linux userland, shared libraries, and the compiled C++ binary. The WASM container image contains literally one file — `llama-simple.wasm`. That is the entire container.
+
+**Memory usage: 4.08 GB vs 211 MB — ~19x less**
+
+The model weights are roughly the same size in both cases (~862 MB). The difference is everything Docker's native container dragged in alongside the model — CUDA library stubs, runtime allocations, OS-level buffers. WasmEdge loads only what the wasm module explicitly requests through wasi-nn.
+
+**Load time: 2142 ms vs 1953 ms — WasmEdge is slightly faster**
+
+A real, measured, reproducible result across multiple runs. The WASM container loads the model into memory faster than the native container. Consistent margin of about 8-10%.
+
+**Eval speed: 42.55 tok/s vs 4.65 tok/s — native binary is faster**
+
+This is the honest trade-off. The native llama.cpp binary calls the GGML inference engine directly with zero abstraction. The WASM binary crosses the wasi-nn API boundary once per token — that boundary crossing, combined with the `llama-simple.wasm` binary not exposing a `--threads` flag (so it uses fewer CPU cores than the `-t 8` we passed to Demo 1), results in lower throughput on CPU.
+
+This gap closes with GPU via the CUDA backend for wasi-nn. On CPU-only, it is an honest, known trade-off of the abstraction layer.
+
+---
+
+## When to Use WasmEdge Containers for AI
+
+**Use WasmEdge when:**
+- Deploying to edge devices or IoT where memory and image size are hard constraints
+- Running multi-tenant AI inference where memory density matters — fitting more model instances per node
+- Deploying across heterogeneous hardware (x86 cloud + ARM edge) without maintaining multiple images
+- Security isolation between inference jobs is required by default
+- Cold start time at the runtime level matters
+
+**Do not use WasmEdge when:**
+- Raw token throughput on a single powerful GPU machine is the primary requirement
+- Your workload is heavily tied to the Python ecosystem and Hugging Face libraries
+- Your current stack is working well and you have no portability or density problem
+- You need very large models (70B+) with aggressive GPU optimisation
+
+---
+
+## Setting Up the Full Environment
+
+Full setup instructions are in the GitHub repository. At a high level:
+
+1. Install Docker
+2. Install WasmEdge + wasi-nn GGML plugin (single curl command)
+3. Build crun from source with `--with-wasmedge`
+4. Register crun with Docker's daemon config
+5. Register WasmEdge's shared library with the system linker
+6. Download the GGUF model from Hugging Face
+7. Build the `FROM scratch` wasm container image
+8. Run the demos and compare
+
+The full setup takes about 20-30 minutes on a fresh Ubuntu instance. Every command is documented and verified in the repo.
+
+---
+
+## Why This Matters for Cloud Native AI
+
+The AI inference problem is a packaging and portability problem as much as it is a compute problem. Today's AI deployment model — large Python containers tightly coupled to specific GPU drivers and hardware — doesn't scale gracefully to edge, doesn't work across heterogeneous hardware without manual effort, and consumes far more memory than the model itself requires.
+
+WASM + wasi-nn + WasmEdge is the beginning of a different model: write your inference logic once, package it as a portable binary, and let the runtime handle hardware routing. The same binary on CPU today, GPU tomorrow, without touching the application code.
+
+The ecosystem is still maturing — multi-threaded CPU inference performance, GPU backend coverage, and production tooling are all improving. But the architecture is sound, the CNCF ecosystem backing (WasmEdge, containerd, runwasi) is real, and the results from this demo are reproducible on any compatible hardware.
+
+---
+
+## Resources
+
+- [GitHub Repo — Full setup and demo scripts](https://github.com/Abhineetsaxena)
+- [WasmEdge](https://github.com/WasmEdge/WasmEdge)
+- [LlamaEdge](https://github.com/LlamaEdge/LlamaEdge)
+- [wasi-nn spec](https://github.com/WebAssembly/wasi-nn)
+- [crun](https://github.com/containers/crun)
+- [runwasi](https://github.com/containerd/runwasi)
+- [WasmEdge CNCF page](https://cncf.io/projects/wasmedge-runtime)
+
+---
+
+*Abhineet Saxena — Systems Reliability Engineering II, Nutanix*
+*Presented at KubeCon + CloudNativeCon India 2026*
+*GitHub: [@Abhineetsaxena](https://github.com/Abhineetsaxena)*
+

@@ -1,0 +1,297 @@
+# WASM-Powered AI Containers — KubeCon India 2026 Demo
+
+> **Talk:** Ready, Set, Go: WASM-Powered Containers Taking Your AI To New Heights
+> **Event:** KubeCon + CloudNativeCon India 2026 — June 19, 2026
+> **Author:** [Abhineet Saxena](https://github.com/Abhineetsaxena) · Systems Reliability Engineering II, Nutanix
+
+---
+
+## What This Repo Contains
+
+A fully reproducible demo showing the difference between running an AI workload in a **standard Docker container** (runc) versus a **WasmEdge-powered container** (crun + wasm/wasi), on the same machine, same model, same prompt.
+
+---
+
+## The Setup
+
+| | Demo 1 | Demo 2 |
+|---|---|---|
+| Runtime | runc (default Docker) | crun + WasmEdge |
+| Container image | `ghcr.io/ggml-org/llama.cpp:light` | `wasm-llama-demo:latest` (FROM scratch) |
+| Image size | 1.21 GB | 633 KB |
+| App binary | llama-completion (C++ native) | llama-simple.wasm (WebAssembly) |
+| Model | Llama-3.2-1B-Instruct-Q5_K_M.gguf | same |
+| Hardware | AWS c6i.2xlarge (8 vCPU, 16 GB RAM) | same |
+
+---
+
+## Prerequisites
+
+- Ubuntu 22.04 or 24.04
+- At least 16 GB RAM, 30 GB disk
+- Internet access to pull images and model
+
+---
+
+## Step 1 — Install Docker
+
+```bash
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo usermod -aG docker $USER
+newgrp docker
+docker --version
+```
+
+---
+
+## Step 2 — Install WasmEdge + wasi-nn GGML plugin
+
+```bash
+curl -sSf https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install_v2.sh | bash
+source $HOME/.wasmedge/env
+wasmedge --version
+```
+
+You should see `wasi_nn` listed in the output — this confirms the GGML plugin installed correctly.
+
+---
+
+## Step 3 — Build crun with WasmEdge support
+
+```bash
+sudo apt install -y make git gcc build-essential pkgconf \
+  libtool libsystemd-dev libprotobuf-c-dev libcap-dev \
+  libseccomp-dev libyajl-dev go-md2man autoconf python3 \
+  automake libjson-c-dev
+
+git clone https://github.com/containers/crun
+cd crun
+git submodule update --init
+./autogen.sh
+./configure --with-wasmedge
+make -j$(nproc)
+sudo make install
+crun --version
+```
+
+Confirm you see `+WASM:wasmedge` in the version output.
+
+---
+
+## Step 4 — Register crun with Docker
+
+```bash
+sudo tee /etc/docker/daemon.json > /dev/null <<'EOF'
+{
+  "runtimes": {
+    "crun": {
+      "path": "/usr/local/bin/crun"
+    }
+  }
+}
+EOF
+
+sudo systemctl restart docker
+docker info | grep -A3 "Runtimes"
+```
+
+---
+
+## Step 5 — Register WasmEdge library with system linker
+
+```bash
+echo "/home/ubuntu/.wasmedge/lib" | sudo tee /etc/ld.so.conf.d/wasmedge.conf
+sudo ldconfig
+ldconfig -p | grep wasmedge
+```
+
+---
+
+## Step 6 — Download the model
+
+```bash
+mkdir -p ~/models && cd ~/models
+curl -LO https://huggingface.co/second-state/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q5_K_M.gguf
+ls -lh
+```
+
+---
+
+## Step 7 — Download the WasmEdge AI app and build the container image
+
+```bash
+cd ~/models
+curl -LO https://github.com/LlamaEdge/LlamaEdge/releases/latest/download/llama-simple.wasm
+
+mkdir -p ~/wasm-container-build
+cp ~/models/llama-simple.wasm ~/wasm-container-build/
+cd ~/wasm-container-build
+
+cat > Dockerfile <<'EOF'
+FROM scratch
+COPY --chmod=755 llama-simple.wasm /llama-simple.wasm
+ENTRYPOINT [ "/llama-simple.wasm" ]
+EOF
+
+docker buildx build --platform wasi/wasm -t wasm-llama-demo:latest --load .
+docker images
+```
+
+The `wasm-llama-demo:latest` image should show as **633 KB** total.
+
+---
+
+## Running the Demos
+
+### Demo 1 — Standard Docker container (runc)
+
+```bash
+docker run -d --name d1 \
+  -v ~/models:/models \
+  --entrypoint /app/llama-completion \
+  ghcr.io/ggml-org/llama.cpp:light \
+  -m /models/Llama-3.2-1B-Instruct-Q5_K_M.gguf \
+  -p "Explain WebAssembly in 3 sentences." \
+  -n 128 -no-cnv --perf -t 8
+
+sleep 2 && docker stats d1 --no-stream \
+  --format "{{.MemUsage}}\t{{.CPUPerc}}" > ~/demo1_resources.log
+
+docker wait d1 >/dev/null
+docker logs d1 2>&1 | tee ~/demo1.log
+docker rm -f d1 >/dev/null
+```
+
+### Demo 2 — WasmEdge-powered container (crun)
+
+```bash
+docker run -d --name d2 \
+  --runtime=crun \
+  --platform=wasi/wasm \
+  --annotation run.oci.handler=wasm \
+  --env WASMEDGE_PLUGIN_PATH=/home/ubuntu/.wasmedge/plugin \
+  --env WASMEDGE_WASINN_PRELOAD=default:GGML:AUTO:/models/Llama-3.2-1B-Instruct-Q5_K_M.gguf \
+  -v ~/models:/models \
+  -v /home/ubuntu/.wasmedge/plugin:/home/ubuntu/.wasmedge/plugin \
+  wasm-llama-demo:latest \
+  --prompt "Explain WebAssembly in 3 sentences." \
+  --ctx-size 4096 --n-predict 128 --log-enable
+
+sleep 3 && docker stats d2 --no-stream \
+  --format "{{.MemUsage}}\t{{.CPUPerc}}" > ~/demo2_resources.log
+
+docker wait d2 >/dev/null
+docker logs d2 2>&1 | tee ~/demo2.log
+docker rm -f d2 >/dev/null
+```
+
+### Demo 3 — Compare results
+
+```bash
+chmod +x compare.sh
+./compare.sh
+```
+
+---
+
+## Results (verified on AWS c6i.2xlarge)
+
+```
+METRIC                 DOCKER (runc)        WASMEDGE (crun)
+---------------------- -------------------- --------------------
+Image size             1.21GB               633kB
+Load time (ms)         2142.28              1953.80
+Eval speed (t/s)       42.55                4.65
+Total time (ms)        2334.05              23500.14
+Memory usage           4.078GiB / 15.33GiB  211.6MiB / 15.33GiB
+CPU usage              458.54%              399.85%
+```
+
+---
+
+## Key Takeaways
+
+- **Image size:** WasmEdge container is ~1,900x smaller (633 KB vs 1.21 GB)
+- **Memory:** WasmEdge uses ~19x less memory (211 MB vs 4.08 GB)
+- **Load time:** WasmEdge loads the model slightly faster
+- **Eval speed:** Native binary is faster on CPU — the wasi-nn abstraction layer and thread count difference account for this gap
+- **The trade-off:** WasmEdge trades some raw CPU throughput for dramatically smaller footprint, portability across architectures, and a security sandbox by default
+
+---
+
+## How Demo 2 Works — Architecture
+
+```
+docker run --runtime=crun --platform=wasi/wasm
+        ↓
+crun (OCI runtime, compiled with --with-wasmedge)
+        ↓
+WasmEdge Runtime + wasi-nn GGML Plugin
+        ↓
+llama-simple.wasm (158 KB — no OS, no Linux userland)
+        ↓ calls wasi-nn API
+GGML/llama.cpp backend on host CPU
+        ↓
+Llama-3.2-1B-Instruct-Q5_K_M.gguf (870 MB, on host filesystem)
+```
+
+The WASM sandbox wraps only the **code** (158 KB). The model data lives on the host and is accessed through the wasi-nn interface. Sandbox size and model size are completely independent.
+
+---
+
+## compare.sh
+
+```bash
+#!/bin/bash
+extract() {
+  grep -oP "$2"' time\s*=\s*\K[0-9.]+' "$1" | head -1
+}
+
+L1=$(extract ~/demo1.log "load")
+T1=$(extract ~/demo1.log "total")
+E1=$(grep "eval time" ~/demo1.log | grep -v "prompt eval" | grep -oP '[0-9.]+(?=\s*tokens per second)')
+MEM1=$(cut -f1 ~/demo1_resources.log)
+CPU1=$(cut -f2 ~/demo1_resources.log)
+
+L2=$(extract ~/demo2.log "load")
+T2=$(extract ~/demo2.log "total")
+E2=$(grep "eval time" ~/demo2.log | grep -v "prompt eval" | grep -oP '[0-9.]+(?=\s*tokens per second)')
+MEM2=$(cut -f1 ~/demo2_resources.log)
+CPU2=$(cut -f2 ~/demo2_resources.log)
+
+S1=$(docker images ghcr.io/ggml-org/llama.cpp:light --format "{{.Size}}")
+S2=$(docker images wasm-llama-demo:latest --format "{{.Size}}")
+
+printf "\n%-22s %-20s %-20s\n" "METRIC" "DOCKER (runc)" "WASMEDGE (crun)"
+printf "%-22s %-20s %-20s\n" "----------------------" "--------------------" "--------------------"
+printf "%-22s %-20s %-20s\n" "Image size"       "$S1"    "$S2"
+printf "%-22s %-20s %-20s\n" "Load time (ms)"   "$L1"    "$L2"
+printf "%-22s %-20s %-20s\n" "Eval speed (t/s)" "$E1"    "$E2"
+printf "%-22s %-20s %-20s\n" "Total time (ms)"  "$T1"    "$T2"
+printf "%-22s %-20s %-20s\n" "Memory usage"     "$MEM1"  "$MEM2"
+printf "%-22s %-20s %-20s\n" "CPU usage"        "$CPU1"  "$CPU2"
+echo ""
+```
+
+---
+
+## References
+
+- [WasmEdge GitHub](https://github.com/WasmEdge/WasmEdge)
+- [LlamaEdge GitHub](https://github.com/LlamaEdge/LlamaEdge)
+- [wasi-nn spec](https://github.com/WebAssembly/wasi-nn)
+- [crun GitHub](https://github.com/containers/crun)
+- [runwasi (containerd shim)](https://github.com/containerd/runwasi)
+- [WasmEdge CNCF page](https://cncf.io/projects/wasmedge-runtime)
+- [KubeCon India 2026 Talk](https://kccncind2026.sched.com)
+
+---
+
+## Author
+
+**Abhineet Saxena** — Systems Reliability Engineering II, Nutanix
+GitHub: [@Abhineetsaxena](https://github.com/Abhineetsaxena)
+
+*Presented at KubeCon + CloudNativeCon India 2026*
+
